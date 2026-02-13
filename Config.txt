@@ -1,0 +1,58 @@
+# HTI SYSTEM CONFIGURATION SNAPSHOT (ADVANCED)
+# Generated: 2026-02-09
+
+## 1. DETECTED HARDWARE SPECS (DIAGNOSTIC)
+- CPU: Intel64 Family 6 Model 158 Stepping 10
+- Cores: 4 Physical / 8 Logical (Hyper-threaded)
+- RAM: 15.86 GB Total
+- GPU: NVIDIA GeForce RTX 3050 6GB Laptop GPU
+- VRAM: 6144 MB (Dedicated)
+- OS: Windows 10.0.26100 (Build 26100)
+- Python Version: 3.10.11
+
+## 2. PYTHON ENVIRONMENT (AI LIBRARIES)
+- PyTorch: 2.9.1 (CUDA Enabled)
+- Transformers: 4.57.1
+- Llama-cpp-python: 0.2.84
+- Sentence-Transformers: 5.1.2
+- FastAPI: 0.122.0
+- Uvicorn: 0.38.2
+
+## 3. LLM & AI CORE (src/rag/core.py)
+- Base Model: Mistral-7B-Instruct-v0.2.Q4_K_M.gguf
+- Context Window (n_ctx): 8,192 tokens
+- GPU Offloading (n_gpu_layers): -1 (Full GPU Offload)
+- Batch Size (n_batch): 512
+- Embedding Model: nomic-ai/nomic-embed-text-v1.5 (8k context)
+- Reranker: cross-encoder/ms-marco-MiniLM-L-6-v2
+
+## 4. DATABASE CONFIG (src/database/config.py)
+- Provider: PostgreSQL
+- Host: localhost
+- Port: 5432
+- Database Name: HTI-AI
+- User: postgres
+- Session Timeout: 24 Hours
+
+## 5. STORAGE & TENANCY
+- Base Path: ./client_storage
+- Chat Storage: File-based (JSON)
+- Max Chat Folder Size: 20MB per user
+- Multi-tenancy: Dynamic Client-ID Scoping
+
+## 6. AUTHENTICATION & SECURITY
+- JWT Algorithm: HS256
+- Access Token: 24h
+- Refresh Token: 7 days (HttpOnly, Secure Cookie)
+- CORS: Allowed Origins [localhost:4200, 127.0.0.1:4200]
+
+## 7. INTEGRATIONS
+- Google Search: Enabled (Custom Search API)
+- Search Engine ID: 8509f0e49861345e0
+- SerpAPI: Enabled
+
+## 8. RAG PIPELINE SETTINGS
+- Query Expansion: 3-synonym generation
+- Vector Search: Top-K retrieval
+- Reranking: Enabled (MiniLM-L-6)
+- Hybrid Mode: Web Docs + Local Knowledge

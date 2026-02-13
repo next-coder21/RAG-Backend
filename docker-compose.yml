@@ -1,0 +1,67 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: hti_postgres
+    environment:
+      POSTGRES_DB: hti_rag_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-hti_secure_password_2026}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # HTI RAG Backend
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hti_backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Database
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: hti_rag_db
+      DB_USER: postgres
+      DB_PASSWORD: ${DB_PASSWORD:-hti_secure_password_2026}
+      
+      # JWT
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-hti_engine_production_key_change_this}
+      
+      # Google Search API (Optional)
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      GOOGLE_CSE_ID: ${GOOGLE_CSE_ID:-}
+      
+      # GPU Settings
+      CUDA_VISIBLE_DEVICES: 0
+    volumes:
+      - ./models:/app/models
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+      - ./logs:/app/logs
+    ports:
+      - "8000:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local

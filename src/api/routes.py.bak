@@ -1,0 +1,953 @@
+import os
+import time
+import json
+import uuid
+import secrets
+import string
+import datetime
+import jwt
+import asyncio
+from typing import Optional
+from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, File, UploadFile, Request, Form
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from werkzeug.security import check_password_hash
+
+# Local Modules
+import src.database.actions as db
+import src.api.dependencies as dep
+import src.rag.utils as utils
+from src.api.limiter import limiter
+
+router = APIRouter()
+
+# =========================================================
+# LOCAL MODELS (Specific to Routes)
+# =========================================================
+
+
+
+# =========================================================
+# ADMIN ROUTES (CLIENTS)
+# =========================================================
+
+@router.get("/api/admin/clients", dependencies=[Depends(dep.RequireRole(["superadmin"]))])
+async def admin_get_clients(current_user: dict = Depends(dep.get_current_user)):
+    return db.get_all_clients_with_counts()
+
+@router.post("/api/admin/clients", dependencies=[Depends(dep.RequireRole(["superadmin"]))])
+async def create_client_endpoint(req: dep.CreateClientRequest, current_user: dict = Depends(dep.get_current_user)):
+    
+    result = db.create_client_with_admin(
+        name=req.name,
+        admin_email=req.admin_email,
+        admin_password=req.admin_password,
+        max_users=req.max_users,
+        storage_limit_gb=req.storage_limit_gb,
+        domain_prefix=req.domain_prefix,
+        contact_name=req.contact_name,
+        contact_phone=req.contact_phone,
+        plan_tier=req.plan_tier
+    )
+    
+    if result["success"]:
+        client_id = result["client_id"]
+        try:
+            # Use Global Storage Engine
+            dep.rag_storage.provision_client(client_id)
+            print(f"✅ Storage provisioned for Client ID: {client_id}")
+        except Exception as e:
+            print(f"⚠️ Warning: Folder creation failed: {e}")
+    else:
+        raise HTTPException(400, detail=result.get("error"))
+        
+    # Audit Log
+    db.log_audit_event(current_user["id"], client_id, "CLIENT_CREATED", "client", client_id, details={"name": req.name, "plan": req.plan_tier})
+        
+    return result
+
+@router.patch("/api/admin/clients/{client_id}", dependencies=[Depends(dep.RequireRole(["superadmin"]))])
+async def update_client(
+    client_id: str, 
+    req: dep.ClientUpdateRequest, 
+    current_user: dict = Depends(dep.get_current_user)
+):
+    # 1. Check Permissions (Handled by Dependency)
+    
+    # 2. Convert Pydantic model to dict, excluding keys that were not set
+    update_data = req.dict(exclude_unset=True)
+    
+    # 3. Call Database Action
+    result = db.update_client_details(client_id, update_data)
+    
+    if not result["success"]:
+        raise HTTPException(400, detail=result.get("error"))
+        
+    # Audit Log
+    db.log_audit_event(current_user["id"], client_id, "CLIENT_UPDATED", "client", client_id, details=update_data)
+
+    return {"status": "updated", "updated_fields": list(update_data.keys())}
+
+@router.delete("/api/admin/clients/{client_id}", dependencies=[Depends(dep.RequireRole(["superadmin"]))])
+async def delete_client(
+    client_id: str,
+    current_user: dict = Depends(dep.get_current_user)
+):
+    # Soft delete - set deleted_at timestamp
+    result = db.soft_delete_client(client_id)
+    
+    if not result["success"]:
+        raise HTTPException(400, detail=result.get("error"))
+        
+    # Audit Log
+    db.log_audit_event(current_user["id"], db.get_client_id_by_user(current_user["id"]) or "system", 
+                      "CLIENT_DELETED", "client", client_id, details={"client_id": client_id})
+
+    return {"status": "deleted"}
+
+# =========================================================
+# ADMIN ROUTES (USERS)
+# =========================================================
+
+@router.get("/api/admin/users")
+async def admin_get_users(current_user: dict = Depends(dep.get_current_user)):
+    role = current_user["role"]
+    user_id = current_user["id"]
+    perms = current_user.get("permissions", [])
+    
+    # Update last_active timestamp for online status tracking
+    db.update_user_last_active(user_id)
+
+    if role == "superadmin":
+        return db.get_all_users_details(target_client_id=None)
+    
+    # Check for Permission or Admin Role
+    if role in ["client-admin", "admin"] or "user_read" in perms or "*" in perms:
+        client_id = current_user.get("client_id") or db.get_client_id_by_user(user_id)
+        if not client_id: return [] 
+        return db.get_all_users_details(target_client_id=client_id)
+    
+    raise HTTPException(403, "Insufficient permissions")
+
+@router.post("/api/admin/users")
+async def admin_create_user(req: dep.RegisterRequest, current_user: dict = Depends(dep.get_current_user)):
+    role = current_user["role"]
+    creator_id = current_user["id"]
+    perms = current_user.get("permissions", [])
+    target_client_id = None
+
+    if role == "superadmin":
+        if not req.client_id: raise HTTPException(400, "Superadmin must provide client_id")
+        target_client_id = req.client_id
+    elif role in ["client-admin", "admin"] or "user_create" in perms or "*" in perms:
+        target_client_id = current_user.get("client_id") or db.get_client_id_by_user(creator_id)
+    else:
+        raise HTTPException(403, "Insufficient permissions")
+
+    result = db.create_user(req.username, req.email, req.password, target_client_id, req.role_id)
+    if not result.get("success"): raise HTTPException(400, detail=result.get("error"))
+    
+    # Audit Log
+    new_user_id = result["id"]
+    db.log_audit_event(creator_id, target_client_id, "USER_CREATED", "user", new_user_id, details={"username": req.username, "email": req.email, "role_id": req.role_id})
+
+    return {"message": "User created successfully", "user_id": new_user_id}
+
+@router.patch("/api/admin/users/{user_id}")
+async def update_user(user_id: str, req: dep.UserUpdateRequest, current_user: dict = Depends(dep.get_current_user)):
+    dep.verify_admin_access(current_user, user_id, required_permission="user_edit")
+    if req.username and req.email:
+        result = db.update_user(user_id, req.username, req.email, req.role_id)
+        if not result.get("success"): raise HTTPException(400, detail=result.get("error"))
+        
+    if req.is_active is not None:
+        db.toggle_active_status("users", user_id, req.is_active)
+    if req.password:
+        db.reset_password(user_id, req.password)
+    
+    # Audit Log
+    db.log_audit_event(current_user["id"], current_user.get("client_id"), "USER_UPDATED", "user", user_id, details=req.dict(exclude_unset=True))
+
+    return {"message": "User updated successfully"}
+
+@router.delete("/api/admin/users/{user_id}")
+async def delete_user(user_id: str, current_user: dict = Depends(dep.get_current_user)):
+    dep.verify_admin_access(current_user, user_id, required_permission="user_delete")
+    if not db.soft_delete_user(user_id): raise HTTPException(400, "Failed to delete user")
+    
+    # Audit Log
+    db.log_audit_event(current_user["id"], current_user.get("client_id"), "USER_DELETED", "user", user_id)
+
+    return {"message": "User deleted successfully"}
+
+@router.post("/api/admin/users/{user_id}/reset-password")
+async def manual_password_reset(user_id: str, current_user: dict = Depends(dep.get_current_user)):
+    dep.verify_admin_access(current_user, user_id, required_permission="user_edit")
+    alphabet = string.ascii_letters + string.digits
+    temp_password = ''.join(secrets.choice(alphabet) for i in range(12))
+    if not db.reset_password(user_id, temp_password): raise HTTPException(400, "Failed to reset password")
+    
+    # Audit Log
+    db.log_audit_event(current_user["id"], current_user.get("client_id"), "USER_PASSWORD_RESET", "user", user_id, details={"action": "manual_reset"})
+
+    return {"message": "Password reset successful", "new_password": temp_password}
+
+# =========================================================
+# AUDIT LOGS
+# =========================================================
+
+@router.get("/api/admin/audit-logs")
+async def admin_audit_logs(current_user: dict = Depends(dep.get_current_user)):
+    user_id = current_user["id"]
+    role = current_user["role"]
+    perms = current_user.get("permissions", [])
+
+    # Check permission
+    role_lower = role.lower() if role else ""
+    if role_lower not in ["superadmin", "client-admin"] and "sys_logs" not in perms and "*" not in perms:
+        raise HTTPException(403, "Insufficient permissions")
+
+    # If superadmin, show all logs (pass client_id=None)
+    # If client-admin, show only their client's logs
+    target_client_id = None
+    if role_lower == "superadmin":
+        target_client_id = None # Fetch all
+    else:
+        target_client_id = current_user.get("client_id") or db.get_client_id_by_user(user_id)
+        if not target_client_id: return []
+
+    return db.get_audit_logs(target_client_id)
+
+# =========================================================
+# API KEY MANAGEMENT (PUBLIC LINKS)
+# =========================================================
+
+@router.delete("/api/admin/keys/{key_id}", dependencies=[Depends(dep.RequireRole(["superadmin", "client-admin"]))])
+async def delete_key(key_id: str, current_user: dict = Depends(dep.get_current_user)):
+    """
+    Delete an API key.
+    Non-superadmin users can only delete their own organization's keys.
+    """
+    # Get key details for ownership verification
+    key_data = db.get_api_key_by_id(key_id)
+    if not key_data:
+        raise HTTPException(404, "API key not found")
+    
+    # Verify ownership (non-superadmin must own the key)
+    if current_user["role"] != "superadmin":
+        user_client_id = db.get_client_id_by_user(current_user["id"])
+        if key_data["client_id"] != user_client_id:
+            raise HTTPException(403, "Access denied: You can only delete your organization's API keys")
+    
+    # Delete the key
+    db.delete_api_key(key_id)
+    
+    # Audit Log
+    db.log_audit_event(current_user["id"], key_data["client_id"], "API_KEY_DELETED", "api_key", key_id)
+
+    return {"status": "deleted"}
+
+
+
+@router.get("/api/admin/keys", dependencies=[Depends(dep.RequireRole(["superadmin", "client-admin"]))])
+async def list_keys(current_user: dict = Depends(dep.get_current_user)):
+    return db.get_api_keys(current_user["id"], current_user["role"])
+
+@router.post("/api/admin/keys")
+async def create_key(req: dep.ApiKeyRequest, current_user: dict = Depends(dep.get_current_user)): # Updated type hint
+    role = current_user["role"]
+    user_id = current_user["id"]
+    target_client_id = None
+    department_id = req.department_id
+
+    if role == "superadmin":
+        if not req.client_id:
+            raise HTTPException(400, "Superadmin must select a Client.")
+        target_client_id = req.client_id
+    elif role == "client-admin":
+        target_client_id = db.get_client_id_by_user(user_id)
+    else:
+        raise HTTPException(403, "Access denied")
+    
+    result = db.create_api_key(user_id, target_client_id, req.name, department_id)
+    if not result["success"]: raise HTTPException(400, result["error"])
+
+    # Audit Log
+    # Assuming result may contain 'id' or we use the name to reference. Ideally we want ID.
+    # If create_api_key does not return ID, we log success with name. 
+    # Checking actions logic usually it might return the key.
+    # For safety, we log what we have.
+    new_key_id = result.get("id", "unknown")
+    db.log_audit_event(current_user["id"], target_client_id, "API_KEY_CREATED", "api_key", new_key_id, details={"name": req.name, "department": department_id})
+
+    return result
+
+@router.patch("/api/admin/keys/{key_id}", dependencies=[Depends(dep.RequireRole(["superadmin", "client-admin"]))])
+async def toggle_key(key_id: str, req: dict, current_user: dict = Depends(dep.get_current_user)):
+    """
+    Toggle API key active status.
+    Requires is_active field in request body.
+    Non-superadmin users can only modify their own organization's keys.
+    """
+    # Get key details for ownership verification
+    key_data = db.get_api_key_by_id(key_id)
+    if not key_data:
+        raise HTTPException(404, "API key not found")
+    
+    # Verify ownership (non-superadmin must own the key)
+    if current_user["role"] != "superadmin":
+        user_client_id = db.get_client_id_by_user(current_user["id"])
+        if key_data["client_id"] != user_client_id:
+            raise HTTPException(403, "Access denied: You can only modify your organization's API keys")
+    
+    # Get new status from request
+    new_status = req.get("is_active")
+    if new_status is None:
+        raise HTTPException(400, "is_active field is required")
+    
+    # Update status
+    success = db.update_api_key_status(key_id, new_status)
+    if not success:
+        raise HTTPException(500, "Failed to update API key status")
+    
+    # Audit log with appropriate action
+    action = "API_KEY_ACTIVATED" if new_status else "API_KEY_REVOKED"
+    db.log_audit_event(current_user["id"], key_data["client_id"], action, "api_key", key_id)
+    
+    return {"status": "updated", "is_active": new_status}
+
+@router.post("/api/connect/{token}")
+@limiter.limit("20/minute")
+async def public_api_endpoint(token: str, req: dep.PublicQueryRequest, request: Request): # <--- CHANGED THIS
+    """
+    Public Access Point for Capability URLs.
+    No login required; authentication is embedded in the token.
+    """
+    # 1. Validate Token & Get Context
+    key_data = db.validate_api_key(token)
+    if not key_data or not key_data.get("valid"):
+        raise HTTPException(401, "Invalid or Revoked API Key")
+    
+    client_id = key_data["client_id"]
+    department_id = key_data.get("department_id")
+    q = req.query
+
+    # 2. Server Load Protection
+    if dep.processing_lock.locked() and dep.wait_queue.qsize() >= dep.MAX_WAITING_USERS:
+        raise HTTPException(503, detail="Server overloaded, please try again in a moment.")
+
+    # 3. Stream Response
+    def sse() -> StreamingResponse:
+        """
+        Server-Sent Events generator for streaming chat responses.
+        Yields formatted SSE events with message tokens, completion, or errors.
+        """
+        dep.wait_queue.put(1)
+        try:
+            with dep.processing_lock:
+                if not dep.wait_queue.empty(): 
+                    dep.wait_queue.get()
+                    dep.wait_queue.task_done()
+
+                # Generate response using existing RAG engine
+                stream = dep.rag_generator.generate_stream(
+                    client_id=client_id, 
+                    query=q, 
+                    history=[], # Explicitly stateless
+                    aImode=getattr(req, "mode", "standard"),
+                    department_ids=[department_id] if department_id else None
+                )
+                
+                for token in stream:
+                    yield f"event: message\ndata: {json.dumps({'token': token})}\n\n"
+                
+                yield "event: done\ndata: [DONE]\n\n"
+        except Exception as e:
+            yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+
+    return StreamingResponse(
+        sse(), media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache", 
+            "Connection": "keep-alive",
+            "Access-Control-Allow-Origin": "*"
+        }
+    )
+
+# =========================================================
+# 5. ADMIN: ROLES & DEPARTMENTS
+# =========================================================
+
+@router.get("/api/admin/roles")
+async def get_roles(client_id: Optional[str] = None, current_user: dict = Depends(dep.get_current_user)):
+    user_id = current_user["id"]
+    role = current_user["role"]
+    
+    # SuperAdmin: allow filtering or show all
+    if role == "superadmin":
+        target_client = client_id # Can be specific or None (for all)
+        return db.get_roles(target_client) # db.get_roles needs to handle None = All
+        
+    # Standard User: Force their client_id
+    user_client_id = db.get_client_id_by_user(user_id)
+    if not user_client_id: return []
+    return db.get_roles(user_client_id)
+
+@router.post("/api/admin/roles")
+async def upsert_role(
+    role_data: dict, # Accepts generic dict to be flexible with frontend
+    current_user: dict = Depends(dep.get_current_user)
+):
+    user_id = current_user["id"]
+    role = current_user["role"]
+    client_id = None
+
+    if role == "superadmin":
+        client_id = role_data.get("client_id")
+        if not client_id:
+             # Try to fall back to user context if they masquerade as admin but forgot payload
+             client_id = db.get_client_id_by_user(user_id)
+    else:
+        client_id = db.get_client_id_by_user(user_id)
+
+    if not client_id: raise HTTPException(400, "Client missing")
+    
+    # INPUT VALIDATION
+    name = role_data.get("name", "").strip()
+    if not name or len(name) < 3:
+        raise HTTPException(400, "Role name must be at least 3 characters")
+    if len(name) > 100:
+        raise HTTPException(400, "Role name cannot exceed 100 characters")
+    
+    # Validate permissions format
+    permissions = role_data.get("permissions", [])
+    if not isinstance(permissions, list):
+        raise HTTPException(400, "Permissions must be an array")
+    if not all(isinstance(p, str) for p in permissions):
+        raise HTTPException(400, "All permissions must be strings")
+    
+    # Pre-fetch old permissions for diffing if updating
+    role_id = role_data.get("id")
+    old_permissions = []
+    if role_id:
+        old_permissions = db.get_role_permissions(role_id) or []
+
+    result = db.upsert_role(client_id, role_data)
+    if not result["success"]:
+        error_msg = result.get("error", "Unknown error")
+        # Provide specific error codes
+        if "unique constraint" in error_msg.lower() or "duplicate" in error_msg.lower():
+            raise HTTPException(400, "Role name already exists for this client")
+        elif "foreign key" in error_msg.lower():
+            raise HTTPException(400, "Invalid client or department reference")
+        elif "not found" in error_msg.lower():
+            raise HTTPException(404, error_msg)
+        elif "cannot modify" in error_msg.lower() or "unauthorized" in error_msg.lower():
+            raise HTTPException(403, error_msg)
+        else:
+            raise HTTPException(500, f"Failed to save role: {error_msg}")
+    
+    # Audit Log with Diff
+    action = "ROLE_UPDATED" if role_id else "ROLE_CREATED"
+    
+    details = {"name": role_data.get("name")}
+    
+    if role_id:
+        new_permissions = role_data.get("permissions", [])
+        # Ensure lists
+        old_set = set(old_permissions)
+        new_set = set(new_permissions)
+        
+        added = list(new_set - old_set)
+        removed = list(old_set - new_set)
+        
+        if added: details["added_permissions"] = added
+        if removed: details["removed_permissions"] = removed
+        
+        # Scope Diff (Optional, if sent)
+        # For simplicity, we just log the new scope if present
+        if "department_scope" in role_data:
+            details["new_scope"] = role_data["department_scope"]
+
+    db.log_audit_event(current_user["id"], client_id, action, "role", result["id"], details=details)
+    
+    return result
+
+@router.delete("/api/admin/roles/{role_id}")
+async def delete_role(role_id: str, current_user: dict = Depends(dep.get_current_user)):
+    user_id = current_user["id"]
+    client_id = db.get_client_id_by_user(user_id)
+    
+    result = db.delete_role(role_id, client_id)
+    if not result["success"]: raise HTTPException(400, result["error"])
+    
+    # Audit Log
+    db.log_audit_event(current_user["id"], client_id, "ROLE_DELETED", "role", role_id)
+    
+    return {"status": "deleted"}
+
+@router.get("/api/admin/departments")
+async def get_departments(client_id: Optional[str] = None, current_user: dict = Depends(dep.get_current_user)):
+    user_id = current_user["id"]
+    role = current_user["role"]
+    
+    if role == "superadmin":
+        target_client = client_id
+        return db.get_departments(target_client)
+        
+    user_client_id = db.get_client_id_by_user(user_id)
+    if not user_client_id: return []
+    return db.get_departments(user_client_id)
+
+@router.post("/api/admin/departments")
+async def create_department(data: dict, current_user: dict = Depends(dep.get_current_user)):
+    user_id = current_user["id"]
+    role = current_user["role"]
+    client_id = None
+
+    if role == "superadmin":
+        client_id = data.get("client_id")
+        if not client_id:
+             client_id = db.get_client_id_by_user(user_id)
+    else:
+        client_id = db.get_client_id_by_user(user_id)
+
+    if not client_id: raise HTTPException(400, "Client missing")
+
+    name = data.get("name")
+    if not name: raise HTTPException(400, "Name required")
+    
+    result = db.create_department(client_id, name)
+    if not result.get("id"): 
+        # Fallback if result is error or unexpected structure
+        pass
+
+    # Audit Log
+    new_dept_id = result.get("id")
+    if new_dept_id:
+        db.log_audit_event(current_user["id"], client_id, "DEPARTMENT_CREATED", "department", new_dept_id, details={"name": name})
+
+    return result
+
+
+# =========================================================
+# DASHBOARD ANALYTICS
+# =========================================================
+
+@router.get("/api/admin/dashboard")
+async def get_dashboard_data(current_user: dict = Depends(dep.get_current_user)):
+    role = current_user["role"]
+    user_id = current_user["id"]
+    
+    if role == "superadmin":
+        clients_db = db.get_all_clients_with_counts()
+        total_vectors = sum([c.get('current_storage_gb', 0) * 1000 for c in clients_db]) 
+        
+        # New Real Stats
+        global_stats = db.get_global_stats()
+        recent_logs = db.get_recent_superadmin_activity()
+        
+        # Revenue / Usage Trend
+        revenue_trend_raw = db.get_revenue_analytics(days=8)
+        max_val = max(revenue_trend_raw) if revenue_trend_raw else 1
+        revenue_trend_pct = [int((x / max_val) * 80) + 10 for x in revenue_trend_raw] if max_val > 0 else [10]*8
+        # (normalized to 10-90% range for visual aesthetics)
+
+        client_list = []
+        for c in clients_db:
+            used = c.get('current_storage_gb', 0)
+            limit = c.get('storage_limit_gb', 5)
+            pct = int((used / limit) * 100) if limit > 0 else 0
+            
+            client_list.append({
+                "name": c.get('name', 'Unnamed Client'),
+                "used_gb": round(used, 2),
+                "limit_gb": limit,
+                "percent": pct,
+                "status": "active" if pct < 90 else "critical"
+            })
+
+        # Calculate CPU Load (dynamic)
+        try:
+            import psutil
+            cpu_load = psutil.cpu_percent(interval=0.1)
+        except:
+            cpu_load = 0  # Fallback if psutil not available
+        
+        # Calculate Revenue Growth Trend (now with real data!)
+        current_mrr = global_stats['mrr']
+        prev_mrr = db.get_historical_revenue(days_ago=30)  # 30 days ago
+        
+        revenue_growth = 0
+        if prev_mrr > 0:
+            revenue_growth = round(((current_mrr - prev_mrr) / prev_mrr) * 100, 1)
+        elif current_mrr > 0:
+            # New system, show as 100% growth
+            revenue_growth = 100.0
+        
+        # Calculate Infrastructure Health (dynamic)
+        # Based on: active clients ratio, storage utilization, error rate
+        total_clients = len(clients_db)
+        active_client_count = sum(1 for c in clients_db if c.get('is_active', True))
+        active_ratio = (active_client_count / total_clients * 100) if total_clients > 0 else 100
+        
+        avg_storage_usage = sum(c.get('current_storage_gb', 0) / c.get('storage_limit_gb', 1) for c in clients_db) / total_clients if total_clients > 0 else 0
+        storage_health = max(0, 100 - (avg_storage_usage * 100))  # 100% - average usage
+        
+        infra_health = round((active_ratio * 0.6) + (storage_health * 0.3) + (100 - cpu_load) * 0.1, 1)
+
+        return {
+            "role": "SUPERADMIN",
+            "client_name": "System Command",
+            "infra_health": infra_health,  # Now dynamic!
+            "cpu_load": round(cpu_load, 1),  # Added CPU load
+            "revenue_growth": revenue_growth,  # Added growth trend
+            "active_nodes": len(client_list),
+            "total_vectors": f"{int(total_vectors)}K", 
+            "global_req_sec": global_stats["total_messages"],
+            "revenue_mrr": f"${global_stats['mrr']:,}",
+            "revenue_chart": revenue_trend_pct,
+            "clients": client_list,
+        }
+
+    # Client Admin View
+    client_id = db.get_client_id_by_user(user_id)
+    if not client_id: raise HTTPException(404, "Client context not found")
+    metrics = db.get_client_metrics(client_id)
+    
+    # Use Global Storage Engine for doc stats
+    docs = dep.rag_storage.get_all_documents(client_id)
+    total_docs = len(docs)
+    
+    storage_bytes = metrics["storage_used_bytes"] or 0
+    storage_gb = round(storage_bytes / (1024 * 1024 * 1024), 2)
+    
+    # Real Client Stats
+    recent_logs = db.get_recent_client_activity(client_id)
+    total_queries = db.get_client_total_queries(client_id)
+    token_usage = db.get_client_token_usage(client_id)
+
+    # Calculate Budget & Dynamic Metrics
+    plan = metrics.get('plan_tier', 'standard')
+    budget_limit = 2000.00 if plan == 'enterprise' else 500.00
+    
+    # Cost Algorithm: $0.10 per GB storage + $0.05 per query + $0.00002 per token
+    total_tokens = token_usage['input'] + token_usage['output']
+    est_cost = (storage_gb * 0.10) + (total_queries * 0.05) + (total_tokens * 0.00002)
+
+    avg_latency = db.get_client_avg_latency(client_id)
+    
+    # Calculate Latency Trend (-12% logic)
+    # Compare last 24h vs previous 24h
+    curr_24h = db.get_client_avg_latency(client_id, hours=24)
+    prev_24h = db.get_client_avg_latency(client_id, hours=24, offset_hours=24)
+    
+    latency_trend = 0
+    if prev_24h > 0:
+        latency_trend = round(((curr_24h - prev_24h) / prev_24h) * 100, 1)
+    elif curr_24h > 0:
+        # If no prev data but we have current data, let's treat it as a new baseline (0% or +100% depending on interpretation)
+        # We'll show 0.0 for now to avoid massive spikes
+        latency_trend = 0.0
+
+    return {
+        "role": "CLIENTADMIN",
+        "client_name": metrics["name"],
+        "budget_total": budget_limit,
+        "budget_used": round(est_cost, 2),
+        "token_split": token_usage, 
+        "storage_gb": storage_gb,
+        "storage_limit": float(metrics["storage_limit_gb"]),
+        "indexing_queue": 0, 
+        "total_documents": total_docs,
+        "avg_latency": avg_latency, 
+        "latency_trend": latency_trend,
+        "total_queries": total_queries,
+        "logs": recent_logs
+    }
+
+# =========================================================
+# AUTH ROUTES
+# =========================================================
+
+@router.post("/api/login")
+@limiter.limit("5/minute")
+async def login(req: dep.LoginRequest, request: Request):
+    identifier = req.username if req.username else req.email
+    raw_user = db.get_user_by_identifier(identifier)
+    if not raw_user: raise HTTPException(404, detail="Account not found.")
+
+    user_id, username, pw_hash, role, role_id = raw_user
+    if not check_password_hash(pw_hash, req.password): raise HTTPException(401, detail="Invalid password")
+
+    permissions = db.get_role_permissions(role_id)
+
+    ip = request.headers.get("X-Forwarded-For", request.client.host).split(",")[0]
+    db.log_user_login(user_id, ip, request.headers.get("User-Agent"))
+
+    token = jwt.encode(
+        {"user_id": user_id, "exp": datetime.datetime.utcnow() + datetime.timedelta(hours=24)},
+        dep.SECRET_KEY, algorithm="HS256"
+    )
+    return {"token": token, "user": {"username": username, "role": role, "client_id": db.get_client_id_by_user(user_id), "permissions": permissions}, "message": "Login successful"}
+
+@router.post("/api/register")
+async def register(req: dep.RegisterRequest):
+    """
+    DEPRECATED: Public registration is disabled.
+    Users must be created by administrators via /api/admin/users endpoint.
+    """
+    raise HTTPException(
+        status_code=403,
+        detail="Public registration is disabled. Please contact your administrator to create an account."
+    )
+
+# =========================================================
+# SESSION ROUTES
+# =========================================================
+
+@router.get("/api/sessions")
+async def list_sessions(current_user: dict = Depends(dep.get_current_user)):
+    return db.get_sessions(current_user["id"], current_user["client_id"])
+
+@router.post("/api/sessions")
+async def new_session(req: dep.SessionCreate, current_user: dict = Depends(dep.get_current_user)):
+    user_id = current_user["id"]
+    client_id = current_user["client_id"]
+    # Lazy creation: Pass lazy=True so it doesn't hit DB yet
+    sid = db.create_session(user_id, req.title, lazy=True, client_id=client_id)
+    return {"id": sid, "title": req.title}
+
+@router.delete("/api/sessions/{sid}")
+async def delete_session(sid: str, current_user: dict = Depends(dep.get_current_user)):
+    db.delete_session(sid, current_user["id"], current_user["client_id"])
+    
+    # Audit Log (Optional but good for 'all things')
+    db.log_audit_event(current_user["id"], current_user.get("client_id"), "SESSION_DELETED", "session", sid)
+
+    return {"status": "deleted"}
+
+@router.get("/api/sessions/{sid}/messages")
+async def get_messages(sid: str, current_user: dict = Depends(dep.get_current_user)):
+    return db.get_all_messages(sid, current_user["id"], current_user["client_id"])
+
+# =========================================================
+# UPLOAD & QUERY
+# =========================================================
+
+@router.post("/api/upload")
+@limiter.limit("10/minute")
+async def upload(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...), 
+    department_id: Optional[str] = Form(None), 
+    current_user: dict = Depends(dep.get_current_user)
+):
+    """
+    Handles file upload with scope enforcement.
+    """
+    user_id = current_user["id"]
+    client_id = db.get_client_id_by_user(user_id)
+    if not client_id: raise HTTPException(400, "User is not associated with any organization.")
+
+    # 1. Clean Data Scope Input
+    # If frontend sends "global", "null", or empty string, treat as Global (None for SQL)
+    sql_dept_id = None
+    if department_id and department_id.lower() not in ["global", "null", ""]:
+        sql_dept_id = department_id
+
+    # Check file size
+    file.file.seek(0, 2)
+    file_size = file.file.tell()
+    file.file.seek(0)
+    
+    if not db.check_and_update_storage(client_id, file_size):
+        raise HTTPException(400, detail="Storage Limit Exceeded.")
+
+    try:
+        # 2. Save File Physically
+        saved_path = dep.rag_storage.save_file(client_id, file.file, file.filename)
+    except Exception as e:
+        raise HTTPException(500, detail=f"File save error: {str(e)}")
+
+    # 3. Generate ID & Initialize Status
+    doc_id = str(uuid.uuid4())
+    dep.rag_storage.upload_progress[doc_id] = {
+        "status": "starting", 
+        "total_chunks": 0, 
+        "indexed_chunks": 0
+    }
+
+    # 4. Save Metadata to SQL
+    # We pass sql_dept_id (which is UUID or None) to respect Foreign Key constraints
+    db.upload_document_metadata(client_id, sql_dept_id, user_id, file.filename, saved_path, file_size, doc_id)
+
+    # 5. Trigger Background Task 
+    # We pass the raw 'department_id' or "global" string to the vector engine
+    # Vector DBs handle "tags" better than Nulls.
+    vector_dept_tag = sql_dept_id if sql_dept_id else "global"
+    
+    background_tasks.add_task(
+        dep.rag_storage.process_document_background,
+        client_id,
+        doc_id,
+        file.filename,
+        saved_path,
+        vector_dept_tag # Explicitly pass "global" string for vector metadata
+    )
+    
+    # Audit Log
+    db.log_audit_event(user_id, client_id, "DOCUMENT_UPLOADED", "document", doc_id, details={"filename": file.filename, "size_bytes": file_size})
+
+    return {"status": "queued", "doc_id": doc_id, "filename": file.filename}
+
+@router.get("/api/upload_status/{doc_id}")
+async def get_upload_status(doc_id: str, current_user: dict = Depends(dep.get_current_user)):
+    """
+    Endpoint polled by Frontend to get progress bar data
+    """
+    status = dep.rag_storage.get_status(doc_id)
+    return status
+
+@router.get("/api/files/{filename}")
+async def serve_file(filename: str, current_user: dict = Depends(dep.get_current_user)):
+    user_id = current_user["id"]
+    client_id = db.get_client_id_by_user(user_id)
+    file_path = dep.rag_storage.get_file_path(client_id, filename)
+    if not os.path.exists(file_path): raise HTTPException(404, detail="File not found")
+    return FileResponse(file_path)
+
+@router.get("/api/stats")
+async def stats(current_user: dict = Depends(dep.get_current_user)):
+    client_id = db.get_client_id_by_user(current_user["id"])
+    if not client_id: return {"total_chunks": 0}
+    return dep.rag_storage.get_stats(client_id)
+
+@router.get("/api/docs")
+async def docs(current_user: dict = Depends(dep.get_current_user)):
+    client_id = db.get_client_id_by_user(current_user["id"])
+    if not client_id: return {}
+    return dep.rag_storage.get_all_documents(client_id)
+
+@router.post("/api/query")
+async def query(
+    background_tasks: BackgroundTasks, # Add BackgroundTasks
+    req: dep.QueryRequest, 
+    request: Request
+):
+    q = req.query; sid = req.session_id; mode = getattr(req, "mode")
+    user_id = dep.get_optional_user_id(request)
+    client_id = db.get_client_id_by_user(user_id) if user_id else db.get_default_client_id()
+    
+    if not client_id: raise HTTPException(400, "Organization context missing.")
+    
+    # ... queue/load checks ...
+
+    # 1. Fetch User Scope
+    department_ids = db.get_user_scope(user_id) if user_id else ["*"] 
+
+    # 2. Logic: Everyone should see "Global" documents.
+    final_scope = department_ids
+    if "*" not in department_ids:
+        # Create a copy and add global
+        final_scope = list(department_ids)
+        if "global" not in final_scope:
+            final_scope.append("global")
+            
+    # X. Lazy Session Check: Ensure session exists in DB now that we have a message
+    if user_id and sid:
+        db.ensure_session_exists(sid, user_id, client_id)
+
+    # 3. Save User Message & Get History
+    saved = db.add_message(sid, user_id, client_id, "user", q) if sid else False
+    
+    # Audit Log for Chat Query (Metadata for Dashboard)
+    if user_id:
+        db.log_audit_event(
+            user_id, client_id, "CHAT_QUERY", "chat", sid, 
+            details={"tokens": len(q)//4 + 1, "preview": q[:50]}
+        )
+    
+    start_time = time.time()
+        
+    history = db.get_chat_history(sid, user_id, client_id, limit=6) if sid else []
+    
+    # Debug logging for auto-title
+    print(f"🔍 Auto-Title Debug: history_len={len(history)}, sid={sid}, user_id={user_id}, saved={saved}")
+
+    def sse():
+        dep.wait_queue.put(1)
+        try:
+            with dep.processing_lock:
+                if not dep.wait_queue.empty(): 
+                    dep.wait_queue.get()
+                    dep.wait_queue.task_done()
+
+                # Generate response using existing RAG engine
+                stream = dep.rag_generator.generate_stream(
+                    client_id=client_id, 
+                    query=q, 
+                    history=history, 
+                    aImode=mode,
+                    department_ids=final_scope 
+                )
+                
+                full = ""
+                for token in stream:
+                    full += token
+                    yield f"event: message\ndata: {json.dumps({'token': token})}\n\n"
+                
+                if saved: 
+                    db.add_message(sid, user_id, client_id, "assistant", full)
+                    # Audit Log for Response
+                    latency = round(time.time() - start_time, 2)
+                    db.log_audit_event(
+                        user_id, client_id, "CHAT_RESPONSE", "chat", sid, 
+                        details={"tokens": len(full)//4 + 1, "latency": latency}
+                    )
+                
+                # Auto-Title Trigger - FIXED: Use sync wrapper
+                # Trigger if this is the FIRST exchange (history has 0-1 messages)
+                if len(history) <= 1 and sid and user_id and saved:
+                    print(f"🔄 Auto-Title Task Started for session {sid}")
+                    # Run in background using threading (simpler than async)
+                    import threading
+                    threading.Thread(
+                        target=run_auto_title_background,
+                        args=(dep.rag_generator, sid, q, full, db.update_session_title, user_id, client_id),
+                        daemon=True
+                    ).start()
+                else:
+                    print(f"⏭️ Auto-Title Skipped: history_len={len(history)}, saved={saved}")
+                
+                yield "event: done\ndata: [DONE]\n\n"
+        except Exception as e:
+            yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+
+    return StreamingResponse(
+        sse(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+    )
+
+@router.get("/api/health")
+async def health():
+    return {"status": "online", "busy": dep.processing_lock.locked()}
+
+# Helper function to run auto-title in background thread
+def run_auto_title_background(generator, session_id, user_query, assistant_response, update_callback, user_id, client_id):
+    """Background thread function for auto-title generation."""
+    try:
+        print(f" Auto-Title: Generating title...")
+        prompt = f"Generate a very short (3-5 words) title for this chat:\nUser: {user_query}\nAI: {assistant_response[:200]}...\nTitle:"
+        
+        title = generator.generate_simple(prompt, max_tokens=15).strip()
+        title = title.replace('"', '').replace("'", '')
+        
+        print(f" Auto-Title Generated: '{title}'")
+        
+        if title:
+            success = update_callback(session_id, user_id, client_id, title)
+            print(f" Auto-Title DB Update: {'Success' if success else 'Failed'}")
+    except Exception as e:
+        print(f" Auto-Title Failed: {e}")

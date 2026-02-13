@@ -1,0 +1,259 @@
+# RunPod Pod Configuration for HTI RAG Backend
+# GPU: RTX 3090 or A5000
+# RAM: 32GB
+# CPU: 8 cores
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hti-rag-backend
+  labels:
+    app: hti-rag
+    tier: backend
+    gpu: rtx3090-a5000
+
+spec:
+  # Container specifications
+  containers:
+    - name: hti-backend
+      image: your-dockerhub-username/hti-rag-backend:latest
+
+      # Resource limits and requests
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+          memory: "28Gi" # Leave 4GB for system
+          cpu: "7" # Leave 1 core for system
+        requests:
+          nvidia.com/gpu: 1
+          memory: "24Gi"
+          cpu: "6"
+
+      # Environment variables
+      env:
+        - name: CUDA_VISIBLE_DEVICES
+          value: "0"
+        - name: DB_HOST
+          value: "localhost"
+        - name: DB_PORT
+          value: "5432"
+        - name: DB_NAME
+          value: "hti_rag_db"
+        - name: DB_USER
+          valueFrom:
+            secretKeyRef:
+              name: hti-secrets
+              key: db-user
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: hti-secrets
+              key: db-password
+        - name: JWT_SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: hti-secrets
+              key: jwt-secret
+        - name: GOOGLE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: hti-secrets
+              key: google-api-key
+              optional: true
+        - name: GOOGLE_CSE_ID
+          valueFrom:
+            secretKeyRef:
+              name: hti-secrets
+              key: google-cse-id
+              optional: true
+
+      # Ports
+      ports:
+        - containerPort: 8000
+          name: http
+          protocol: TCP
+
+      # Volume mounts
+      volumeMounts:
+        - name: models
+          mountPath: /app/models
+        - name: data
+          mountPath: /app/data
+        - name: uploads
+          mountPath: /app/uploads
+        - name: logs
+          mountPath: /app/logs
+
+      # Health checks
+      livenessProbe:
+        httpGet:
+          path: /health
+          port: 8000
+        initialDelaySeconds: 60
+        periodSeconds: 30
+        timeoutSeconds: 10
+        failureThreshold: 3
+
+      readinessProbe:
+        httpGet:
+          path: /health
+          port: 8000
+        initialDelaySeconds: 30
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 3
+
+    # PostgreSQL sidecar container
+    - name: postgres
+      image: postgres:15-alpine
+
+      resources:
+        limits:
+          memory: "2Gi"
+          cpu: "1"
+        requests:
+          memory: "1Gi"
+          cpu: "0.5"
+
+      env:
+        - name: POSTGRES_DB
+          value: "hti_rag_db"
+        - name: POSTGRES_USER
+          valueFrom:
+            secretKeyRef:
+              name: hti-secrets
+              key: db-user
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: hti-secrets
+              key: db-password
+
+      ports:
+        - containerPort: 5432
+          name: postgres
+
+      volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
+
+  # Volumes
+  volumes:
+    - name: models
+      persistentVolumeClaim:
+        claimName: hti-models-pvc
+    - name: data
+      persistentVolumeClaim:
+        claimName: hti-data-pvc
+    - name: uploads
+      persistentVolumeClaim:
+        claimName: hti-uploads-pvc
+    - name: logs
+      persistentVolumeClaim:
+        claimName: hti-logs-pvc
+    - name: postgres-data
+      persistentVolumeClaim:
+        claimName: hti-postgres-pvc
+
+  # Restart policy
+  restartPolicy: Always
+
+  # Node selector for GPU
+  nodeSelector:
+    gpu-type: rtx3090-a5000
+
+---
+# Persistent Volume Claims
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hti-models-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hti-data-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 50Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hti-uploads-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hti-logs-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hti-postgres-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+
+---
+# Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: hti-backend-service
+spec:
+  type: LoadBalancer
+  selector:
+    app: hti-rag
+    tier: backend
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+      protocol: TCP
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
+
+---
+# Secrets (Create separately with actual values)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: hti-secrets
+type: Opaque
+stringData:
+  db-user: "postgres"
+  db-password: "CHANGE_THIS_PASSWORD"
+  jwt-secret: "CHANGE_THIS_JWT_SECRET"
+  google-api-key: "YOUR_GOOGLE_API_KEY_OPTIONAL"
+  google-cse-id: "YOUR_GOOGLE_CSE_ID_OPTIONAL"
