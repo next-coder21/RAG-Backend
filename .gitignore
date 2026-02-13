@@ -16,7 +16,8 @@ aibackend/
 .env.*.local
 
 # AI Models (Large Files)
-models/
+models/*
+!models/.gitkeep
 *.gguf
 *.bin
 *.onnx
