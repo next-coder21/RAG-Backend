@@ -1,0 +1,39 @@
+# Python requirements
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+env/
+aibackend/
+
+# Environment Variables
+.env
+.env.local
+.env.*.local
+
+# AI Models (Large Files)
+models/
+*.gguf
+*.bin
+*.onnx
+
+# Data and Storage
+data/
+client_storage/
+uploads/
+logs/
+*.log
+*.db
+*.sqlite
+
+# IDEs
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+thumbs.db
